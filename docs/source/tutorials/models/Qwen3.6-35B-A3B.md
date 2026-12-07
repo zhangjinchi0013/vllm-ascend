@@ -883,6 +883,136 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
 #### 5.4.2 Configure Prefill and Decode
 
+=== "950DT Products"
+
+    This tab extends the W8A8 MXFP8 950DT deployment in [Section 5.2](#52-prefill-decode-disaggregation-950dt-products).
+
+    | Service | Physical NPU | TP | DP | HTTP port | Mooncake KV port | MemCache lookup |
+    | ------- | ------------ | -- | -- | --------- | ---------------- | --------------- |
+    | Prefill | 0 | 1 | 1 | 30060 | 55440 | Enabled |
+    | Decode | 1 | 1 | 1 | 30050 | 56460 | Disabled |
+
+    ##### Prepare LocalService
+
+    Prepare the container, service NIC and IP, and Pull proxy as described in Section 5.2. Use the same `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` checkpoint and tokenizer on both sides. Prepare and mount the HIXL endpoint resources at `/etc/hixlep` for physical NPUs `0` and `1`.
+
+    This example uses `device_urma` for UB. Follow the 950DT container and UB prerequisites in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend). These include exposing `/dev/ummu` and `/dev/uburma` and mounting `/usr/bin/urma_admin`, `/lib/route.conf`, and `/etc/hccl_rootinfo.json`.
+
+    Save the following as `mmc-local.conf` in the configuration directory for both P and D. Replace `<META_SERVICE_IP>` with the address chosen in [Section 5.4.1](#541-prepare-memcache). The AscendStore workers initialize LocalService inside vLLM.
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:55037
+    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:56037
+    ock.mmc.log_level = info
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_urma
+    ock.mmc.local_service.dram.size = 1GB
+    ock.mmc.local_service.max.dram.size = 1024GB
+    ock.mmc.local_service.storage.enabled = false
+    ```
+
+    This example allocates `1GB` of host DRAM per LocalService instance. Size the pool for the prefix lengths under test and the total host memory available after reserving memory for both serving processes.
+
+    ##### Update the P and D launchers
+
+    Reuse `run_p.sh` and `run_d.sh` from Section 5.2, including their device assignments, parallelism, service endpoints, and local prefix caching. In both scripts, add the following after the existing runtime and library setup and before `vllm serve`:
+
+    ```bash
+    source "<MEMCACHE_CONFIG_DIR>/memcache-env.sh"
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+    ```
+
+    Replace each existing `--kv-transfer-config` value with its JSON object below, enclosed in single quotes. `MultiConnector` groups Mooncake V2 and AscendStore. Both sides use non-layerwise MemCache operation. `lookup_rpc_port` identifies a local IPC socket. Use different identifiers for services sharing `VLLM_RPC_BASE_PATH` and the same DP index.
+
+    **Prefill (`run_p.sh`)**
+
+    ```json
+    {
+      "kv_connector": "MultiConnector",
+      "kv_role": "kv_producer",
+      "kv_load_failure_policy": "fail",
+      "kv_port": "55440",
+      "engine_id": "4",
+      "kv_connector_extra_config": {
+        "connectors": [
+          {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_buffer_device": "npu",
+            "kv_role": "kv_producer",
+            "kv_port": "55440",
+            "engine_id": "4",
+            "kv_connector_extra_config": {
+              "ascend_local_comm_res_path": "/etc/hixlep",
+              "prefill": {
+                "dp_size": 1,
+                "tp_size": 1
+              },
+              "decode": {
+                "dp_size": 1,
+                "tp_size": 1
+              }
+            }
+          },
+          {
+            "kv_connector": "AscendStoreConnector",
+            "kv_role": "kv_producer",
+            "kv_connector_extra_config": {
+              "backend": "memcache",
+              "lookup_rpc_port": "0",
+              "use_layerwise": false,
+              "enable_lookup": true
+            }
+          }
+        ]
+      }
+    }
+    ```
+
+    **Decode (`run_d.sh`)**
+
+    ```json
+    {
+      "kv_connector": "MultiConnector",
+      "kv_role": "kv_consumer",
+      "kv_load_failure_policy": "fail",
+      "kv_port": "56460",
+      "engine_id": "6",
+      "kv_connector_extra_config": {
+        "connectors": [
+          {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_buffer_device": "npu",
+            "kv_role": "kv_consumer",
+            "kv_port": "56460",
+            "engine_id": "6",
+            "kv_connector_extra_config": {
+              "ascend_local_comm_res_path": "/etc/hixlep",
+              "prefill": {
+                "dp_size": 1,
+                "tp_size": 1
+              },
+              "decode": {
+                "dp_size": 1,
+                "tp_size": 1
+              }
+            }
+          },
+          {
+            "kv_connector": "AscendStoreConnector",
+            "kv_role": "kv_consumer",
+            "kv_connector_extra_config": {
+              "backend": "memcache",
+              "lookup_rpc_port": "1",
+              "use_layerwise": false,
+              "enable_lookup": false
+            }
+          }
+        ]
+      }
+    }
+    ```
+
 === "A3 Series"
 
     This tab extends the W8A8 A3 deployment in [Section 5.3](#53-prefill-decode-disaggregation).
@@ -932,6 +1062,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     {
       "kv_connector": "MultiConnector",
       "kv_role": "kv_producer",
+      "kv_load_failure_policy": "fail",
       "kv_port": "55440",
       "engine_id": "4",
       "kv_connector_extra_config": {
@@ -974,6 +1105,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     {
       "kv_connector": "MultiConnector",
       "kv_role": "kv_consumer",
+      "kv_load_failure_policy": "fail",
       "kv_port": "56460",
       "engine_id": "6",
       "kv_connector_extra_config": {
@@ -1010,139 +1142,20 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     }
     ```
 
-=== "950DT Products"
-
-    This tab extends the W8A8 MXFP8 950DT deployment in [Section 5.2](#52-prefill-decode-disaggregation-950dt-products).
-
-    | Service | Physical NPU | TP | DP | HTTP port | Mooncake KV port | MemCache lookup |
-    | ------- | ------------ | -- | -- | --------- | ---------------- | --------------- |
-    | Prefill | 0 | 1 | 1 | 30060 | 55440 | Enabled |
-    | Decode | 1 | 1 | 1 | 30050 | 56460 | Disabled |
-
-    ##### Prepare LocalService
-
-    Prepare the container, service NIC and IP, and Pull proxy as described in Section 5.2. Use the same `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` checkpoint and tokenizer on both sides. Prepare and mount the HIXL endpoint resources at `/etc/hixlep` for physical NPUs `0` and `1`.
-
-    This example uses `device_urma` for UB. Follow the 950DT container and UB prerequisites in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend). These include exposing `/dev/ummu` and `/dev/uburma` and mounting `/usr/bin/urma_admin`, `/lib/route.conf`, and `/etc/hccl_rootinfo.json`.
-
-    Save the following as `mmc-local.conf` in the configuration directory for both P and D. Replace `<META_SERVICE_IP>` with the address chosen in [Section 5.4.1](#541-prepare-memcache). The AscendStore workers initialize LocalService inside vLLM.
-
-    ```ini
-    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:55037
-    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:56037
-    ock.mmc.log_level = info
-    ock.mmc.local_service.world_size = 256
-    ock.mmc.local_service.protocol = device_urma
-    ock.mmc.local_service.dram.size = 1GB
-    ock.mmc.local_service.max.dram.size = 1024GB
-    ock.mmc.local_service.storage.enabled = false
-    ```
-
-    This example allocates `1GB` of host DRAM per LocalService instance. Size the pool for the prefix lengths under test and the total host memory available after reserving memory for both serving processes.
-
-    ##### Update the P and D launchers
-
-    Reuse `run_p.sh` and `run_d.sh` from Section 5.2, including their device assignments, parallelism, service endpoints, and local prefix caching. In both scripts, add the following after the existing runtime and library setup and before `vllm serve`:
-
-    ```bash
-    source "<MEMCACHE_CONFIG_DIR>/memcache-env.sh"
-    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
-    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-    ```
-
-    Replace each existing `--kv-transfer-config` value with its JSON object below, enclosed in single quotes. `MultiConnector` groups Mooncake V2 and AscendStore. Both sides use non-layerwise MemCache operation. `lookup_rpc_port` identifies a local IPC socket. Use different identifiers for services sharing `VLLM_RPC_BASE_PATH` and the same DP index.
-
-    **Prefill (`run_p.sh`)**
-
-    ```json
-    {
-      "kv_connector": "MultiConnector",
-      "kv_role": "kv_producer",
-      "kv_port": "55440",
-      "engine_id": "4",
-      "kv_connector_extra_config": {
-        "connectors": [
-          {
-            "kv_connector": "MooncakeConnectorV2",
-            "kv_buffer_device": "npu",
-            "kv_role": "kv_producer",
-            "kv_port": "55440",
-            "engine_id": "4",
-            "kv_connector_extra_config": {
-              "ascend_local_comm_res_path": "/etc/hixlep",
-              "prefill": {
-                "dp_size": 1,
-                "tp_size": 1
-              },
-              "decode": {
-                "dp_size": 1,
-                "tp_size": 1
-              }
-            }
-          },
-          {
-            "kv_connector": "AscendStoreConnector",
-            "kv_role": "kv_producer",
-            "kv_connector_extra_config": {
-              "backend": "memcache",
-              "lookup_rpc_port": "0",
-              "use_layerwise": false,
-              "enable_lookup": true
-            }
-          }
-        ]
-      }
-    }
-    ```
-
-    **Decode (`run_d.sh`)**
-
-    ```json
-    {
-      "kv_connector": "MultiConnector",
-      "kv_role": "kv_consumer",
-      "kv_port": "56460",
-      "engine_id": "6",
-      "kv_connector_extra_config": {
-        "connectors": [
-          {
-            "kv_connector": "MooncakeConnectorV2",
-            "kv_buffer_device": "npu",
-            "kv_role": "kv_consumer",
-            "kv_port": "56460",
-            "engine_id": "6",
-            "kv_connector_extra_config": {
-              "ascend_local_comm_res_path": "/etc/hixlep",
-              "prefill": {
-                "dp_size": 1,
-                "tp_size": 1
-              },
-              "decode": {
-                "dp_size": 1,
-                "tp_size": 1
-              }
-            }
-          },
-          {
-            "kv_connector": "AscendStoreConnector",
-            "kv_role": "kv_consumer",
-            "kv_connector_extra_config": {
-              "backend": "memcache",
-              "lookup_rpc_port": "1",
-              "use_layerwise": false,
-              "enable_lookup": false
-            }
-          }
-        ]
-      }
-    }
-    ```
-
 #### 5.4.3 Start and verify the pooled service
 
-1. After MetaService is ready, run `bash run_p.sh` and `bash run_d.sh` in separate terminals. Verify LocalService registration and DRAM capacity in the MemCache logs or at the configured MetaService metrics endpoint.
+1. For this verification, export `VLLM_SERVER_DEV_MODE=1` in the Prefill terminal before starting Prefill. After MetaService is ready, run `bash run_p.sh` and `bash run_d.sh` in separate terminals. Verify LocalService registration and DRAM capacity in the MemCache logs or at the configured MetaService metrics endpoint.
 2. Check both P and D `/health` endpoints on the service IP and HTTP ports `30060` and `30050`. Once both respond successfully, follow [Section 5.3.3](#533-proxy-and-functional-verification) for A3 or [Section 5.2.3](#523-proxy-and-functional-verification) for 950DT to start the Pull proxy and send a short generation request. Check that the request returns generated text and that the P and D logs show a successful Mooncake KV transfer.
-3. Send a long prompt to model `qwen3.6` through the proxy. After Prefill stores the prefix in MemCache, send another prompt with the same long token prefix and a different suffix. Confirm a valid response and look for a positive `kvpool hit tokens` count and a positive `need to load` count for that request in the Prefill logs. If the prefix is still in the local NPU KV cache, the request can complete without a DRAM load. Repeat after the local prefix has been evicted while it is still present in MemCache.
+3. Send a long prompt to model `qwen3.6` through the proxy. Wait for the Prefill logs to confirm that the prefix has been saved to MemCache.
+4. Clear the local NPU prefix cache by sending the following request directly to Prefill. Replace `<PREFILL_IP>` with the Prefill service IP. `reset_external=false` preserves the stored prefix in the shared DRAM pool.
+
+    ```bash
+    curl --noproxy '*' --fail --silent --show-error -X POST \
+      'http://<PREFILL_IP>:30060/reset_prefix_cache?reset_external=false'
+    ```
+
+5. After the reset succeeds, send another request through the proxy with the same long token prefix and a different suffix. Verify that the request returns generated text, the Prefill logs report positive `kvpool hit tokens` and `need to load` counts, and the MemCache logs show a successful read.
+
 
 ## 6 Functional Verification
 
