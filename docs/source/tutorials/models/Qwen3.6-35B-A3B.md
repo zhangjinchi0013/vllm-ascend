@@ -1156,7 +1156,6 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
 5. After the reset succeeds, send another request through the proxy with the same long token prefix and a different suffix. Verify that the request returns generated text, the Prefill logs report positive `kvpool hit tokens` and `need to load` counts, and the MemCache logs show a successful read.
 
-
 ## 6 Functional Verification
 
 After the server is started, send a request to verify basic model functionality.
