@@ -1,0 +1,8 @@
+pr: 1
+entries:
+  - category: feature
+    text: >-
+      Qwen3.6-35B TP1 on A3 can now use FlashInfer Mega GDN for speculative
+      decode with RecoverSSM. Install a wheel providing mega_gdn_decode and
+      set enable_mega_gdn to true in additional config. Prefill and mixed
+      batches continue to use native GDN.
