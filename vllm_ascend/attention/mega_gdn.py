@@ -23,6 +23,19 @@ def _nd(tensor):
     return tensor if torch_npu.get_npu_format(tensor) == 2 else torch_npu.npu_format_cast(tensor, 2)
 
 
+def _can_write_output(hidden_states, output) -> bool:
+    # FlashInfer requires a contiguous ND destination disjoint from the input.
+    return (
+        output is not None
+        and output.shape == hidden_states.shape
+        and output.dtype == hidden_states.dtype
+        and output.device == hidden_states.device
+        and output.is_contiguous()
+        and torch_npu.get_npu_format(output) == 2
+        and output.untyped_storage().data_ptr() != hidden_states.untyped_storage().data_ptr()
+    )
+
+
 def _projection(layer, inputs, outputs):
     weight = _nd(layer.weight)
     if weight.dtype == torch.int8:
@@ -212,7 +225,7 @@ def forward_mega_gdn(layer, hidden_states, output=None):
             return out
         return torch.zeros_like(original).index_copy_(0, token_indices, out)
 
-    def decode(x):
+    def decode(x, *, target=None):
         # The metadata builder refreshes these shared global page IDs before replay.
         slots = meta.mega_decode_page_ids
         if slots is None:
@@ -236,6 +249,7 @@ def forward_mega_gdn(layer, hidden_states, output=None):
             ba_scale=ba[2],
             o_scale=o[2],
             gated_eps=layer.layer_norm_epsilon,
+            out=target,
             backend="ascendc",
         )
         if capturing:
@@ -263,13 +277,7 @@ def forward_mega_gdn(layer, hidden_states, output=None):
             pages is not None
             and pages.token_indices is None
             and pages.slots.numel() > 0
-            and output is not None
-            and output.shape == hidden_states.shape
-            and output.dtype == hidden_states.dtype
-            and output.device == hidden_states.device
-            and output.is_contiguous()
-            and torch_npu.get_npu_format(output) == 2
-            and output.untyped_storage().data_ptr() != hidden_states.untyped_storage().data_ptr()
+            and _can_write_output(hidden_states, output)
         ):
             target = output
         if (
@@ -308,9 +316,10 @@ def forward_mega_gdn(layer, hidden_states, output=None):
         and meta.num_spec_decode_tokens == hidden_states.shape[0]
         and hidden_states.is_contiguous()
     ):
-        result = decode(hidden_states)
+        target = output if _can_write_output(hidden_states, output) else None
+        result = decode(hidden_states, target=target)
         maybe_save_kv_layer_to_connector(layer.prefix, [])
-        if output is not None:
+        if output is not None and target is None:
             output[: result.shape[0]].copy_(result)
         return result
 
