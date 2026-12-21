@@ -36,7 +36,17 @@ Each record contains correction `u`, effective key `k_hat`, and scalar decay
 
 ### Kernel launch
 
-The flat grid has `ceil(V / BV) * L * head_groups * B` programs.
+On Atlas A3, aligned commits can use the native Ascend C kernel adapted from
+[#26937](https://github.com/vllm-project/vllm-ascend/pull/26937). This path
+supports batches of 2–128, windows of 4, 6 or 8 tokens (3, 5 or 7 draft
+tokens), 32 value heads, `K=V=128` and FP32 checkpoint and replay pages.
+It reuses the device address table and commit plan. Each task prefetches the
+next tile into a second buffer and retains the source until it has computed
+both requested checkpoints. The window is a runtime argument.
+
+Other layouts, unsupported configurations and builds without the native
+operator use Triton. The Triton grid has
+`ceil(V / BV) * L * head_groups * B` programs.
 
 Ordinary state commit processes one head per program. The Ascend 950 grouped path
 handles two adjacent heads when `K=V=128` and `HV` is even and at least two. Unlike
@@ -142,6 +152,7 @@ Run from the repository root with the Ascend NPU test stack.
 
 ```bash
 pytest -sv -o junit_family=xunit1 \
+  tests/e2e/nightly/single_node/ops/singlecard_ops/test_gdn_recoverssm_commit_a3.py \
   tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py \
   --junitxml=gdn_recoverssm_commit.xml
 ```
