@@ -67,10 +67,28 @@ def test_native_commit_pages(npu, window, monkeypatch):
         native(*args)
 
     monkeypatch.setattr(torch.ops._C_ascend, "gdn_recoverssm_commit_a3", counted)
-    for (state, _), (original, _) in zip(layers, initial):
-        state.copy_(original)
+
+    def reset():
+        for (state, _), (original, _) in zip(layers, initial):
+            state.copy_(original)
+
+    def check_pages():
+        for (state, replay), expected, (_, records) in zip(layers, reference, initial):
+            torch.testing.assert_close(state.cpu(), expected.cpu(), atol=2e-6, rtol=2e-5)
+            assert torch.equal(replay.cpu(), records.cpu())
+
+    reset()
     run(table)
     assert calls == [True]
-    for (state, replay), expected, (_, records) in zip(layers, reference, initial):
-        torch.testing.assert_close(state.cpu(), expected.cpu(), atol=2e-6, rtol=2e-5)
-        assert torch.equal(replay.cpu(), records.cpu())
+    check_pages()
+
+    # Reset in place so graph replay sees the original source pages at the
+    # addresses captured by the device table, including the aliased boundary.
+    reset()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        run(table)
+    assert len(calls) == 2
+    reset()
+    graph.replay()
+    check_pages()
