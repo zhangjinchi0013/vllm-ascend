@@ -58,7 +58,8 @@ set(VLLM_ASCEND_CUSTOM_OP
 
 if(SOC_VERSION MATCHES "ascend910_93.*")
     list(APPEND VLLM_ASCEND_CUSTOM_OP
-        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/gdn_recoverssm/commit.cpp)
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/gdn_recoverssm/commit.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/qfa_quant_cache/kernel.cpp)
 endif()
 
 if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
@@ -83,7 +84,9 @@ endif()
 
 # Sparse KV cache offloading is currently supported on Atlas A3 only.
 if(SOC_VERSION MATCHES "ascend910_93.*")
-  list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/gdn_recoverssm/binding.cpp)
+  list(APPEND VLLM_ASCEND_SRC
+      ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/gdn_recoverssm/binding.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/qfa_quant_cache/binding.cpp)
   find_package(OpenMP REQUIRED)
 endif()
 

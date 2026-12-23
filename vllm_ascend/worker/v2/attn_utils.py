@@ -240,7 +240,12 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             spec = customize_attention_spec(attn_module.get_attn_backend(), spec)
         if type(spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
             spec = mxfp_cache_spec(spec)
-        elif type(spec) is FullAttentionSpec and is_qfa_int8_kv_quant(vllm_config):
+        elif (
+            type(spec) is FullAttentionSpec
+            and is_qfa_int8_kv_quant(vllm_config)
+            # A floating-point draft keeps its own layout under an INT8 target.
+            and not (attn_module.is_draft_layer and spec.dtype in (torch.float16, torch.bfloat16))
+        ):
             spec = qfa_int8_cache_spec(spec)
         kv_cache_spec[layer_name] = spec
         if isinstance(spec, AttentionSpec) and getattr(attn_module, "align_kv_cache_with_mamba", True):
@@ -1315,7 +1320,7 @@ def _allocate_kv_cache(
                     # One packet-backed allocation holds K, V and both scales.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
-                if is_qfa_int8_kv_quant(vllm_config):
+                if layer_spec.dtype == torch.int8 and is_qfa_int8_kv_quant(vllm_config):
                     # One packet allocation: K + FP32 K_descale + V.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
@@ -1676,7 +1681,11 @@ def _reshape_kv_cache_v2(
                 kv_caches[layer_name] = mxfp_cache_views_for_spec(raw_cache, kv_cache_spec, kernel_block_size)
                 continue
 
-            if type(kv_cache_spec) is FullAttentionSpec and is_qfa_int8_kv_quant(vllm_config):
+            if (
+                type(kv_cache_spec) is FullAttentionSpec
+                and kv_cache_spec.dtype == torch.int8
+                and is_qfa_int8_kv_quant(vllm_config)
+            ):
                 raw_cache = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError("QFA INT8 requires one combined raw allocation per layer.")
