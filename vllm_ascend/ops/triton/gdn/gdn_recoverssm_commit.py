@@ -412,8 +412,7 @@ def gdn_recoverssm_commit(
     table = state_commit_cache_address_stride_table
     plan = (commit_lens, final_state_indices, boundary_state_indices, boundary_recovery_lens)
     if (
-        align_mode
-        and spec_query_len in (4, 6, 8)
+        spec_query_len in (4, 6, 8)
         and 2 <= batch <= 128
         and state.device.type == "npu"
         and state.dtype == replay.dtype == torch.float32

@@ -12,13 +12,15 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test
     packed_layer,
 )
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import gdn_recoverssm_commit  # noqa: E402
+from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan  # noqa: E402
 
 npu = pytest.fixture(npu_device, name="npu")
 
 
 @pytest.mark.parametrize("window", [4, 6, 8])
+@pytest.mark.parametrize("align_mode", [True, False])
 @torch.inference_mode()
-def test_native_commit_pages(npu, window, monkeypatch):
+def test_native_commit_pages(npu, window, align_mode, monkeypatch):
     pytest.importorskip("vllm_ascend.vllm_ascend_C")
     if not hasattr(torch.ops._C_ascend, "gdn_recoverssm_commit_a3"):
         pytest.skip("This build does not provide A3 GDN commit")
@@ -29,12 +31,22 @@ def test_native_commit_pages(npu, window, monkeypatch):
     # Cover source-as-boundary, identical final/boundary, an extra destination,
     # null and negative sources, zero accepted tokens and null destination.
     src = index([[p] + [0] * (window - 1) for p in (1, 2, 3, 4, 5, 6, 0, -1)])[:, 0]
-    plan = (
-        index([window, 2, 3, 1, 0, 1, 2, 1]),
-        index([7, 2, 3, 4, 5, 0, 6, 6]),
-        index([1, 2, 8, 0, 0, 0, 0, 0]),
-        index([window - 1, 2, 1, 0, 0, 0, 0, 0]),
-    )
+    accepted = index([window, 2, 3, 1, 0, 1, 2, 1])
+    if align_mode:
+        plan = (
+            accepted,
+            index([7, 2, 3, 4, 5, 0, 6, 6]),
+            index([1, 2, 8, 0, 0, 0, 0, 0]),
+            index([window - 1, 2, 1, 0, 0, 0, 0, 0]),
+        )
+    else:
+        # A reused plan must not retain boundary writes from an earlier batch.
+        storage = torch.full((6, src.numel()), 7, dtype=torch.int32, device=npu)
+        offsets = index([i * window for i in range(src.numel() + 1)])
+        prepare_commit_plan(accepted, src, offsets, *storage, spec_query_len=window, null_block_id=0)
+        assert storage[3].tolist() == [1, 2, 3, 4, 0, 6, 0, 0]
+        assert not storage[4:].count_nonzero().item()
+        plan = (storage[0], storage[3], storage[4], storage[5])
     layers = []
     for channel_first in (True, False):
         layer, _ = packed_layer(npu, 9, 16, 32, 128, 128, window, torch.float32, channel_first)
@@ -51,7 +63,7 @@ def test_native_commit_pages(npu, window, monkeypatch):
     initial = [(s.clone(), r.clone()) for s, r in layers]
 
     def run(addresses):
-        gdn_recoverssm_commit(*layers[0], addresses, src, *plan, spec_query_len=window, align_mode=True)
+        gdn_recoverssm_commit(*layers[0], addresses, src, *plan, spec_query_len=window, align_mode=align_mode)
 
     # Padding the layer axis keeps the same valid per-layer addresses while
     # forcing the fallback through the original strided table views.
